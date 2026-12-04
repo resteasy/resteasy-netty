@@ -34,6 +34,11 @@ Then you can use either the embedded server or client dependencies.
 <dependencies>
     <dependency>
         <groupId>dev.resteasy.netty</groupId>
+        <artifactId>resteasy-netty-client</artifactId>
+    </dependency>
+
+    <dependency>
+        <groupId>dev.resteasy.netty</groupId>
         <artifactId>resteasy-reactor-netty-client</artifactId>
     </dependency>
 
@@ -57,13 +62,26 @@ Issues are kept in https://github.com/resteasy/resteasy-netty/issues[GitHub Issu
 
 To compile RESTEasy Netty, you need JDK 25 or later. The build produces Java 17 bytecode.
 
-If you want to build the project without running the tests, you need to pull down a clone of the RESTEasy repository and
-run:
+To build the project and run the tests:
 
 [source,bash]
 ----
-$ mvn clean install
+$ ./mvnw clean install
 ----
+
+To build without running the tests, add `-DskipTests`.
+
+=== Faster local test runs
+
+The `netty-client` tests run with Netty's leak detection at the `paranoid` level, which tracks every buffer and slows
+the tests down. For a faster local run, turn leak detection off:
+
+[source,bash]
+----
+$ ./mvnw clean install -Dleak.detection.level=disabled
+----
+
+This also skips the buffer leak checks of the tests, so CI keeps the default.
 
 == Contribute
 

@@ -41,6 +41,11 @@
                 <artifactId>resteasy-reactor-netty-client</artifactId>
                 <version>${project.version}</version>
             </dependency>
+            <dependency>
+                <groupId>dev.resteasy.netty</groupId>
+                <artifactId>resteasy-netty-client</artifactId>
+                <version>${project.version}</version>
+            </dependency>
         </dependencies>
     </dependencyManagement>
 
