@@ -297,7 +297,7 @@ public class NettyHttpRequest extends BaseHttpRequest {
                         return;
                     if (cancelled)
                         return;
-                    done = true;
+                    markDone();
                     nettyFlush();
                 }
             }
@@ -309,7 +309,7 @@ public class NettyHttpRequest extends BaseHttpRequest {
                         return false;
                     if (cancelled)
                         return false;
-                    done = true;
+                    markDone();
                     return internalResume(entity, t -> nettyFlush());
                 }
             }
@@ -321,7 +321,7 @@ public class NettyHttpRequest extends BaseHttpRequest {
                         return false;
                     if (cancelled)
                         return false;
-                    done = true;
+                    markDone();
                     return internalResume(ex, t -> nettyFlush());
                 }
             }
@@ -335,7 +335,7 @@ public class NettyHttpRequest extends BaseHttpRequest {
                     if (done) {
                         return false;
                     }
-                    done = true;
+                    markDone();
                     cancelled = true;
                     return internalResume(Response.status(Response.Status.SERVICE_UNAVAILABLE).build(), t -> nettyFlush());
                 }
@@ -348,12 +348,20 @@ public class NettyHttpRequest extends BaseHttpRequest {
                         return true;
                     if (done)
                         return false;
-                    done = true;
+                    markDone();
                     cancelled = true;
                     return internalResume(
                             Response.status(Response.Status.SERVICE_UNAVAILABLE).header(HttpHeaders.RETRY_AFTER, retryAfter)
                                     .build(),
                             t -> nettyFlush());
+                }
+            }
+
+            private void markDone() {
+                done = true;
+                if (timeoutFuture != null) {
+                    timeoutFuture.cancel(false);
+                    timeoutFuture = null;
                 }
             }
 
@@ -375,7 +383,7 @@ public class NettyHttpRequest extends BaseHttpRequest {
                         return true;
                     if (done)
                         return false;
-                    done = true;
+                    markDone();
                     cancelled = true;
                     return internalResume(
                             Response.status(Response.Status.SERVICE_UNAVAILABLE).header(HttpHeaders.RETRY_AFTER, retryAfter)
