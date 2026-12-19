@@ -16,6 +16,7 @@ import java.util.HashSet;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 
@@ -357,10 +358,16 @@ public class NettyHttpRequest extends BaseHttpRequest {
                 }
             }
 
+            // All callers hold responseLock, so setTimeout cannot install another timer during completion.
             private void markDone() {
                 done = true;
                 if (timeoutFuture != null) {
-                    timeoutFuture.cancel(false);
+                    try {
+                        timeoutFuture.cancel(false);
+                    } catch (RejectedExecutionException ignored) {
+                        // Off the event loop, Netty cancels the timer before it queues the removal task.
+                        // A full queue can reject that task. We still need to deliver the response and run its callbacks.
+                    }
                     timeoutFuture = null;
                 }
             }
