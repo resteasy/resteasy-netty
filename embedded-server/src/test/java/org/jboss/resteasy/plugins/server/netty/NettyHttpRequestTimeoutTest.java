@@ -5,7 +5,10 @@
 
 package org.jboss.resteasy.plugins.server.netty;
 
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.util.Date;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
@@ -34,6 +37,7 @@ import io.netty.channel.ChannelPromise;
 import io.netty.channel.embedded.EmbeddedChannel;
 import io.netty.handler.codec.http.DefaultHttpRequest;
 import io.netty.handler.codec.http.FullHttpResponse;
+import io.netty.handler.codec.http.HttpHeaderNames;
 import io.netty.handler.codec.http.HttpMethod;
 import io.netty.handler.codec.http.HttpVersion;
 import io.netty.util.concurrent.DefaultEventExecutor;
@@ -82,20 +86,41 @@ class NettyHttpRequestTimeoutTest {
 
     @Test
     void cancelRemovesTimeout() {
-        assertTimeoutRemoved(response -> response.cancel());
+        assertCancellation(response -> Assertions.assertTrue(response.cancel()), null);
     }
 
     @Test
     void cancelWithDelayRemovesTimeout() {
-        assertTimeoutRemoved(response -> response.cancel(10));
+        assertCancellation(response -> Assertions.assertTrue(response.cancel(10)), "10");
     }
 
     @Test
     void cancelWithDateRemovesTimeout() {
-        assertTimeoutRemoved(response -> response.cancel(new Date(0)));
+        assertCancellation(response -> Assertions.assertTrue(response.cancel(new Date(0))),
+                "Thu, 01 Jan 1970 00:00:00 GMT");
     }
 
-    private void assertTimeoutRemoved(Consumer<ResteasyAsynchronousResponse> finish) {
+    private void assertCancellation(Consumer<ResteasyAsynchronousResponse> cancel, String retryAfter) {
+        var response = assertTimeoutRemoved(cancel);
+        Assertions.assertTrue(response.isCancelled());
+        Assertions.assertTrue(response.cancel());
+        Assertions.assertFalse(response.resume(Response.ok().build()));
+        assertSingleResponse(503, retryAfter);
+    }
+
+    private void assertSingleResponse(int status, String retryAfter) {
+        FullHttpResponse message = channel.readOutbound();
+        Assertions.assertNotNull(message);
+        try {
+            Assertions.assertEquals(status, message.status().code());
+            Assertions.assertEquals(retryAfter, message.headers().get(HttpHeaderNames.RETRY_AFTER));
+            Assertions.assertNull(channel.readOutbound());
+        } finally {
+            message.release();
+        }
+    }
+
+    private ResteasyAsynchronousResponse assertTimeoutRemoved(Consumer<ResteasyAsynchronousResponse> finish) {
         var response = suspend();
         var timeouts = new AtomicInteger();
         response.setTimeoutHandler(ignored -> timeouts.incrementAndGet());
@@ -107,6 +132,60 @@ class NettyHttpRequestTimeoutTest {
         channel.advanceTimeBy(1, TimeUnit.MINUTES);
         channel.runScheduledPendingTasks();
         Assertions.assertEquals(0, timeouts.get());
+        return response;
+    }
+
+    @Test
+    void runningTimeoutHandlerCannotResumeAnAlreadyResumedResponse() throws Exception {
+        var executor = new DefaultEventExecutor();
+        var release = new CountDownLatch(1);
+        try {
+            channel.pipeline().addLast(executor, "timer", new ChannelInboundHandlerAdapter());
+            var response = newRequest(channel.pipeline().context("timer")).getAsyncContext().suspend();
+            var started = new CountDownLatch(1);
+            var lateResume = new CompletableFuture<Boolean>();
+            var completions = new AtomicInteger();
+            response.register((CompletionCallback) failure -> completions.incrementAndGet());
+            response.setTimeoutHandler(suspended -> {
+                started.countDown();
+                try {
+                    Assertions.assertTrue(release.await(5, TimeUnit.SECONDS));
+                    lateResume.complete(suspended.resume(Response.status(503).build()));
+                } catch (Throwable failure) {
+                    lateResume.completeExceptionally(failure);
+                }
+            });
+            Assertions.assertTrue(response.setTimeout(1, TimeUnit.MILLISECONDS));
+            Assertions.assertTrue(started.await(5, TimeUnit.SECONDS));
+            Assertions.assertTrue(response.resume(Response.ok().build()));
+            release.countDown();
+
+            Assertions.assertFalse(lateResume.get(5, TimeUnit.SECONDS));
+            Assertions.assertEquals(1, completions.get());
+            assertSingleResponse(200, null);
+        } finally {
+            release.countDown();
+            channel.pipeline().remove("timer");
+            executor.shutdownGracefully(0, 5, TimeUnit.SECONDS).sync();
+        }
+    }
+
+    @Test
+    void failedFlushStillRemovesTimeout() {
+        channel.freezeTime();
+        var request = newRequest(transport);
+        var failure = new IOException("Flush failed");
+        request.getResponse().setOutputStream(new ByteArrayOutputStream() {
+            @Override
+            public void flush() throws IOException {
+                throw failure;
+            }
+        });
+        var response = request.getAsyncContext().suspend();
+        Assertions.assertTrue(response.setTimeout(1, TimeUnit.MINUTES));
+        var thrown = Assertions.assertThrows(RuntimeException.class, response::complete);
+        Assertions.assertSame(failure, thrown.getCause());
+        Assertions.assertEquals(-1, channel.runScheduledPendingTasks());
     }
 
     @Test
@@ -220,14 +299,7 @@ class NettyHttpRequestTimeoutTest {
                 executor.submit(noop).get(5, TimeUnit.SECONDS);
             }
             channel.runPendingTasks();
-            FullHttpResponse message = channel.readOutbound();
-            Assertions.assertNotNull(message);
-            try {
-                Assertions.assertEquals(200, message.status().code());
-                Assertions.assertNull(channel.readOutbound());
-            } finally {
-                message.release();
-            }
+            assertSingleResponse(200, null);
         } finally {
             release.countDown();
             executor.shutdownGracefully(0, 5, TimeUnit.SECONDS).sync();
