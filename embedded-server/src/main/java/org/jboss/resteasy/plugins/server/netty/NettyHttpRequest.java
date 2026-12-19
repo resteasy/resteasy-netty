@@ -19,6 +19,7 @@ import java.util.concurrent.CompletionStage;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BooleanSupplier;
 
 import jakarta.ws.rs.ServiceUnavailableException;
 import jakarta.ws.rs.container.AsyncResponse;
@@ -296,106 +297,82 @@ public class NettyHttpRequest extends BaseHttpRequest {
                 synchronized (responseLock) {
                     if (done)
                         return;
-                    if (cancelled)
-                        return;
-                    markDone();
+                    done = true;
                     nettyFlush();
                 }
             }
 
             @Override
             public boolean resume(Object entity) {
-                synchronized (responseLock) {
-                    if (done)
-                        return false;
-                    if (cancelled)
-                        return false;
-                    markDone();
-                    return internalResume(entity, t -> nettyFlush());
-                }
+                return dispatch(false, () -> internalResume(entity, t -> nettyFlush()));
             }
 
             @Override
             public boolean resume(Throwable ex) {
-                synchronized (responseLock) {
-                    if (done)
-                        return false;
-                    if (cancelled)
-                        return false;
-                    markDone();
-                    return internalResume(ex, t -> nettyFlush());
-                }
+                return dispatch(false, () -> internalResume(ex, t -> nettyFlush()));
             }
 
             @Override
             public boolean cancel() {
-                synchronized (responseLock) {
-                    if (cancelled) {
-                        return true;
-                    }
-                    if (done) {
-                        return false;
-                    }
-                    markDone();
-                    cancelled = true;
-                    return internalResume(Response.status(Response.Status.SERVICE_UNAVAILABLE).build(), t -> nettyFlush());
-                }
+                return dispatch(true, () -> internalResume(Response.status(Response.Status.SERVICE_UNAVAILABLE).build(),
+                        t -> nettyFlush()));
             }
 
             @Override
             public boolean cancel(int retryAfter) {
-                synchronized (responseLock) {
-                    if (cancelled)
-                        return true;
-                    if (done)
-                        return false;
-                    markDone();
-                    cancelled = true;
-                    return internalResume(
-                            Response.status(Response.Status.SERVICE_UNAVAILABLE).header(HttpHeaders.RETRY_AFTER, retryAfter)
-                                    .build(),
-                            t -> nettyFlush());
-                }
-            }
-
-            // All callers hold responseLock, so setTimeout cannot install another timer during completion.
-            private void markDone() {
-                done = true;
-                if (timeoutFuture != null) {
-                    try {
-                        timeoutFuture.cancel(false);
-                    } catch (RejectedExecutionException ignored) {
-                        // Off the event loop, Netty cancels the timer before it queues the removal task.
-                        // A full queue can reject that task. We still need to deliver the response and run its callbacks.
-                    }
-                    timeoutFuture = null;
-                }
-            }
-
-            protected void nettyFlush() {
-                flushed = true;
-                try {
-                    synchronized (responseLock) {
-                        nettyResponse.finish();
-                    }
-                } catch (IOException e) {
-                    throw new RuntimeException(e);
-                }
+                return cancelWithRetryAfter(retryAfter);
             }
 
             @Override
             public boolean cancel(Date retryAfter) {
+                return cancelWithRetryAfter(retryAfter);
+            }
+
+            private boolean cancelWithRetryAfter(Object retryAfter) {
+                return dispatch(true, () -> internalResume(
+                        Response.status(Response.Status.SERVICE_UNAVAILABLE).header(HttpHeaders.RETRY_AFTER, retryAfter)
+                                .build(),
+                        t -> nettyFlush()));
+            }
+
+            private boolean dispatch(boolean cancel, BooleanSupplier delivery) {
                 synchronized (responseLock) {
-                    if (cancelled)
-                        return true;
                     if (done)
-                        return false;
-                    markDone();
-                    cancelled = true;
-                    return internalResume(
-                            Response.status(Response.Status.SERVICE_UNAVAILABLE).header(HttpHeaders.RETRY_AFTER, retryAfter)
-                                    .build(),
-                            t -> nettyFlush());
+                        return cancel && cancelled;
+                    done = true;
+                    cancelled = cancel;
+                    try {
+                        return delivery.getAsBoolean();
+                    } catch (RuntimeException | Error failure) {
+                        // Dispatch failed before the completion callback could flush the response.
+                        cancelTimeout();
+                        throw failure;
+                    }
+                }
+            }
+
+            protected void nettyFlush() {
+                synchronized (responseLock) {
+                    flushed = true;
+                    try {
+                        // Off the event loop, removing the timer takes a queue slot. Submit the response first.
+                        nettyResponse.finish();
+                    } catch (IOException e) {
+                        throw new RuntimeException(e);
+                    } finally {
+                        cancelTimeout();
+                    }
+                }
+            }
+
+            private void cancelTimeout() {
+                if (timeoutFuture != null) {
+                    try {
+                        timeoutFuture.cancel(false);
+                    } catch (RejectedExecutionException ignored) {
+                        // Netty cancelled the timer before it tried to queue its removal.
+                    }
+                    timeoutFuture = null;
                 }
             }
 
@@ -434,12 +411,13 @@ public class NettyHttpRequest extends BaseHttpRequest {
             }
 
             protected void handleTimeout() {
+                // An asynchronous response can be done while its write is still pending.
+                if (done)
+                    return;
                 if (timeoutHandler != null) {
                     timeoutHandler.handleTimeout(this);
                     return;
                 }
-                if (done)
-                    return;
                 resume(new ServiceUnavailableException());
             }
         }
