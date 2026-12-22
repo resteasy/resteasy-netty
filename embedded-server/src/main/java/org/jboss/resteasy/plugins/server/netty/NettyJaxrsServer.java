@@ -10,6 +10,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
 
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLEngine;
@@ -62,6 +63,7 @@ public class NettyJaxrsServer implements EmbeddedJaxrsServer<NettyJaxrsServer> {
     protected SecurityDomain domain;
     private EventLoopGroup eventLoopGroup;
     private EventLoopGroup eventExecutor;
+    private Channel serverChannel;
     private int ioWorkerCount = Runtime.getRuntime().availableProcessors() * 2;
     private int executorThreadCount = 16;
     private SSLContext sslContext;
@@ -139,15 +141,22 @@ public class NettyJaxrsServer implements EmbeddedJaxrsServer<NettyJaxrsServer> {
             socketAddress = new InetSocketAddress(hostname, configuredPort);
         }
 
-        Channel channel = bootstrap.bind(socketAddress).syncUninterruptibly().channel();
-        runtimePort = ((InetSocketAddress) channel.localAddress()).getPort();
+        serverChannel = bootstrap.bind(socketAddress).syncUninterruptibly().channel();
+        runtimePort = ((InetSocketAddress) serverChannel.localAddress()).getPort();
     }
 
     @Override
     public void stop() {
         runtimePort = -1;
-        eventLoopGroup.shutdownGracefully();
-        eventExecutor.shutdownGracefully();
+        if (serverChannel != null) {
+            serverChannel.close().syncUninterruptibly();
+            serverChannel = null;
+        }
+        // Use a short quiet period and wait, so the port is free when stop() returns
+        final var loopShutdown = eventLoopGroup.shutdownGracefully(100, 5000, TimeUnit.MILLISECONDS);
+        final var executorShutdown = eventExecutor.shutdownGracefully(100, 5000, TimeUnit.MILLISECONDS);
+        loopShutdown.awaitUninterruptibly();
+        executorShutdown.awaitUninterruptibly();
 
         if (deployment != null) {
             deployment.stop();
